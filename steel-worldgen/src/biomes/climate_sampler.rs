@@ -58,7 +58,7 @@ impl OverworldClimateSampler {
         let block_z = quart_z << 2;
 
         // Ensure column cache is populated for this (x, z)
-        cache.ensure(block_x, block_z, &self.noises);
+        cache.ensure_climate(block_x, block_z, &self.noises);
 
         let block_x = f64::from(block_x);
         let block_y = f64::from(block_y);
@@ -97,7 +97,7 @@ impl OverworldClimateSampler {
         chunk_block_x: i32,
         chunk_block_z: i32,
     ) {
-        cache.init_grid(chunk_block_x, chunk_block_z, &self.noises);
+        cache.init_climate_grid(chunk_block_x, chunk_block_z, &self.noises);
     }
 
     /// Finds the climate-biased overworld spawn origin.

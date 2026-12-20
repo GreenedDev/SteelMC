@@ -244,11 +244,13 @@ impl<T> LightChunkSlotArray<T> {
 
     /// Returns the value at a raw chunk slot.
     #[must_use]
+    #[inline]
     pub fn get_slot(&self, chunk_slot: usize) -> Option<&T> {
         self.values.get(chunk_slot).and_then(Option::as_ref)
     }
 
     /// Returns the mutable value at a raw chunk slot.
+    #[inline]
     pub fn get_mut_slot(&mut self, chunk_slot: usize) -> Option<&mut T> {
         self.values.get_mut(chunk_slot).and_then(Option::as_mut)
     }
@@ -372,11 +374,13 @@ impl<T> LightSectionSlotArray<T> {
 
     /// Returns the value at a raw section slot.
     #[must_use]
+    #[inline]
     pub fn get_slot(&self, section_slot: usize) -> Option<&T> {
         self.values.get(section_slot).and_then(Option::as_ref)
     }
 
     /// Returns the mutable value at a raw section slot.
+    #[inline]
     pub fn get_mut_slot(&mut self, section_slot: usize) -> Option<&mut T> {
         self.values.get_mut(section_slot).and_then(Option::as_mut)
     }
@@ -740,17 +744,35 @@ impl LightCacheLayout {
 
     /// Returns cache slot data for a cached block's neighboring block.
     #[must_use]
+    #[inline]
     pub fn cached_neighbor(
         self,
         cached_block: CachedLightBlock,
         direction: Direction,
     ) -> Option<CachedLightBlock> {
         let (dx, dy, dz) = direction.offset();
-        self.cached_block_by_coords(
-            cached_block.block_pos.x().checked_add(dx)?,
-            cached_block.block_pos.y().checked_add(dy)?,
-            cached_block.block_pos.z().checked_add(dz)?,
-        )
+        let x = cached_block.block_pos.x().checked_add(dx)?;
+        let y = cached_block.block_pos.y().checked_add(dy)?;
+        let z = cached_block.block_pos.z().checked_add(dz)?;
+        let local_x = (cached_block.local_index & LIGHT_LOCAL_BLOCK_MASK) as i32;
+        let local_z = ((cached_block.local_index >> LIGHT_LOCAL_BLOCK_Z_SHIFT)
+            & LIGHT_LOCAL_BLOCK_MASK) as i32;
+        let local_y = ((cached_block.local_index >> LIGHT_LOCAL_BLOCK_Y_SHIFT)
+            & LIGHT_LOCAL_BLOCK_MASK) as i32;
+        let next_x = local_x + dx;
+        let next_y = local_y + dy;
+        let next_z = local_z + dz;
+        if (0..16).contains(&next_x) && (0..16).contains(&next_y) && (0..16).contains(&next_z) {
+            let delta = (next_x - local_x)
+                + (next_z - local_z) * (1 << LIGHT_LOCAL_BLOCK_Z_SHIFT)
+                + (next_y - local_y) * (1 << LIGHT_LOCAL_BLOCK_Y_SHIFT);
+            return Some(CachedLightBlock {
+                block_pos: BlockPos::new(x, y, z),
+                section_slot: cached_block.section_slot,
+                local_index: (cached_block.local_index as isize + delta as isize) as usize,
+            });
+        }
+        self.cached_block_by_coords(x, y, z)
     }
 
     /// Decodes a packed queue position and returns its cache slot data.

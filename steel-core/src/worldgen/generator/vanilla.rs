@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::{cell::Cell, iter, marker::PhantomData, sync::Arc};
 
-use glam::{DVec3, IVec3};
+use glam::IVec3;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
@@ -969,11 +969,13 @@ impl<N: VanillaPostNoiseStateType + NoiseSpawnTarget> ChunkGenerator for Vanilla
                     }
                 }
 
+                let mut column_top = scan_top;
                 // Flush batched writes — holds each section's write guard once
                 if !pending_writes.is_empty() {
-                    chunk.write_column(local_x, local_z, &pending_writes);
+                    chunk.write_column_blocks(local_x, local_z, &pending_writes);
                     for &(relative_y, state) in &pending_writes {
                         column_buf[relative_y] = state;
+                        column_top = column_top.max(min_y + relative_y as i32);
                     }
                 }
 
@@ -991,9 +993,16 @@ impl<N: VanillaPostNoiseStateType + NoiseSpawnTarget> ChunkGenerator for Vanilla
                         &mut pending_writes,
                     );
                     if !pending_writes.is_empty() {
-                        chunk.write_column(local_x, local_z, &pending_writes);
+                        chunk.write_column_blocks(local_x, local_z, &pending_writes);
+                        for &(relative_y, state) in &pending_writes {
+                            if let Some(slot) = column_buf.get_mut(relative_y) {
+                                *slot = state;
+                            }
+                            column_top = column_top.max(min_y + relative_y as i32);
+                        }
                     }
                 }
+                chunk.update_worldgen_column_heightmaps(local_x, local_z, column_buf, column_top);
             }
         }
     }
@@ -1231,47 +1240,50 @@ pub(crate) fn fuzzed_biome_at_block<F: FnMut(IVec3) -> u16>(
 pub(crate) fn fuzzed_biome_quart_position(biome_zoom_seed: i64, pos: BlockPos) -> IVec3 {
     let abs = pos.0 - IVec3::splat(2);
     let parent = IVec3::new(abs.x >> 2, abs.y >> 2, abs.z >> 2);
-    let fract = DVec3::new(
-        f64::from(abs.x & 3),
-        f64::from(abs.y & 3),
-        f64::from(abs.z & 3),
-    ) / 4.0;
+    let fract_x = f64::from(abs.x & 3) / 4.0;
+    let fract_y = f64::from(abs.y & 3) / 4.0;
+    let fract_z = f64::from(abs.z & 3) / 4.0;
+    let rval_after_cx = [
+        lcg_next(biome_zoom_seed, i64::from(parent.x)),
+        lcg_next(biome_zoom_seed, i64::from(parent.x + 1)),
+    ];
 
     let mut min_i = 0usize;
     let mut min_dist = f64::INFINITY;
 
-    for i in 0..8usize {
-        let x_even = (i & 4) == 0;
-        let y_even = (i & 2) == 0;
-        let z_even = (i & 1) == 0;
-        let cx = if x_even { parent.x } else { parent.x + 1 };
-        let cy = if y_even { parent.y } else { parent.y + 1 };
-        let cz = if z_even { parent.z } else { parent.z + 1 };
-        let dx = if x_even { fract.x } else { fract.x - 1.0 };
-        let dy = if y_even { fract.y } else { fract.y - 1.0 };
-        let dz = if z_even { fract.z } else { fract.z - 1.0 };
+    for (cx_idx, &rval_cx) in rval_after_cx.iter().enumerate() {
+        let cx = parent.x + cx_idx as i32;
+        let dx = if cx_idx == 0 { fract_x } else { fract_x - 1.0 };
+        for cy_idx in 0..2usize {
+            let cy = parent.y + cy_idx as i32;
+            let dy = if cy_idx == 0 { fract_y } else { fract_y - 1.0 };
+            let rval_cy = lcg_next(rval_cx, i64::from(cy));
+            for cz_idx in 0..2usize {
+                let cz = parent.z + cz_idx as i32;
+                let dz = if cz_idx == 0 { fract_z } else { fract_z - 1.0 };
 
-        // BiomeManager.getFiddledDistance — identical sequence to
-        // FuzzedBiomeColumn::compute_cy_group but without the column cache.
-        let mut rval = lcg_next(biome_zoom_seed, i64::from(cx));
-        rval = lcg_next(rval, i64::from(cy));
-        rval = lcg_next(rval, i64::from(cz));
-        rval = lcg_next(rval, i64::from(cx));
-        rval = lcg_next(rval, i64::from(cy));
-        rval = lcg_next(rval, i64::from(cz));
-        let fx = get_fiddle(rval);
-        rval = lcg_next(rval, biome_zoom_seed);
-        let fy = get_fiddle(rval);
-        rval = lcg_next(rval, biome_zoom_seed);
-        let fz = get_fiddle(rval);
+                // BiomeManager.getFiddledDistance — identical sequence to
+                // FuzzedBiomeColumn::compute_cy_group.
+                let mut rval = lcg_next(rval_cy, i64::from(cz));
+                rval = lcg_next(rval, i64::from(cx));
+                rval = lcg_next(rval, i64::from(cy));
+                rval = lcg_next(rval, i64::from(cz));
+                let fx = get_fiddle(rval);
+                rval = lcg_next(rval, biome_zoom_seed);
+                let fy = get_fiddle(rval);
+                rval = lcg_next(rval, biome_zoom_seed);
+                let fz = get_fiddle(rval);
 
-        let dx = dx + fx;
-        let dy = dy + fy;
-        let dz = dz + fz;
-        let dist = dz * dz + dy * dy + dx * dx;
-        if min_dist > dist {
-            min_i = i;
-            min_dist = dist;
+                let dx = dx + fx;
+                let dy = dy + fy;
+                let dz = dz + fz;
+                let dist = dz * dz + dy * dy + dx * dx;
+                let i = (cx_idx << 2) | (cy_idx << 1) | cz_idx;
+                if min_dist > dist {
+                    min_i = i;
+                    min_dist = dist;
+                }
+            }
         }
     }
 

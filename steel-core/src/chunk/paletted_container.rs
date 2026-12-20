@@ -172,10 +172,12 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPalette<V, DI
         }
     }
 
+    #[inline]
     fn get(&self, x: usize, y: usize, z: usize) -> V {
         self.value_at_index(Self::linear(x, y, z))
     }
 
+    #[inline]
     fn get_at_index(&self, linear: usize) -> V {
         self.value_at_index(linear)
     }
@@ -271,12 +273,21 @@ impl<V: Hash + Eq + Copy + Default + Debug, const DIM: usize> PalettedContainer<
     #[must_use]
     #[expect(clippy::boxed_local, reason = "callers pass boxed cubes from worldgen")]
     pub fn from_cube(cube: Box<Cube<V, DIM>>) -> Self {
-        let mut palette: Vec<(V, u16)> = Vec::new();
-        let mut index_by_value: FxHashMap<V, usize> = FxHashMap::default();
         let total = Self::VOLUME;
         let flat = cube.as_flattened().as_flattened();
+        let mut runs = Self::runs(flat);
+        let Some((start, end, first)) = runs.next() else {
+            return Self::Homogeneous(V::default());
+        };
+        if start == 0 && end == total {
+            return Self::Homogeneous(first);
+        }
 
-        for (start, end, v) in Self::runs(flat) {
+        let mut palette: Vec<(V, u16)> = Vec::new();
+        let mut index_by_value: FxHashMap<V, usize> = FxHashMap::default();
+        palette.push((first, (end - start) as u16));
+        index_by_value.insert(first, 0);
+        for (start, end, v) in runs {
             let run_len = (end - start) as u16;
             if let Some(&pos) = index_by_value.get(&v) {
                 palette[pos].1 += run_len;
@@ -345,6 +356,8 @@ impl<V: Hash + Eq + Copy + Default + Debug, const DIM: usize> PalettedContainer<
     }
 
     /// Gets the value at the given coordinates.
+    #[expect(clippy::inline_always, reason = "hot block-state read path")]
+    #[inline(always)]
     pub fn get(&self, x: usize, y: usize, z: usize) -> V {
         match self {
             Self::Homogeneous(value) => *value,
@@ -362,6 +375,7 @@ impl<V: Hash + Eq + Copy + Default + Debug, const DIM: usize> PalettedContainer<
     ///
     /// The index layout is `x + z * DIM + y * DIM * DIM`, matching the flat
     /// order used when serializing palette data and by `ScalableLux` light propagation.
+    #[inline]
     pub fn get_at_index(&self, index: usize) -> V {
         debug_assert!(index < Self::VOLUME);
 
@@ -433,7 +447,17 @@ impl<V: Hash + Eq + Copy + Default + Debug, const DIM: usize> PalettedContainer<
     /// Idempotent: a no-op if already in [`Self::Building`].
     ///
     /// Allocates a `Cube` holding the current values.
+    #[inline]
     pub fn enter_building_mode(&mut self) {
+        if matches!(self, Self::Building(_)) {
+            return;
+        }
+        self.enter_building_mode_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enter_building_mode_slow(&mut self) {
         match self {
             Self::Building(_) => {}
             Self::Homogeneous(value) => {
@@ -458,6 +482,16 @@ impl<V: Hash + Eq + Copy + Default + Debug, const DIM: usize> PalettedContainer<
 
                 *self = Self::Building(cube);
             }
+        }
+    }
+
+    /// Switches into building mode and returns the mutable raw cube slice.
+    #[inline]
+    pub fn enter_building_slice_mut(&mut self) -> &mut [V] {
+        self.enter_building_mode();
+        match self {
+            Self::Building(cube) => cube.as_flattened_mut().as_flattened_mut(),
+            _ => unreachable!("enter_building_mode always leaves Building state"),
         }
     }
 
@@ -502,6 +536,7 @@ impl<V: Hash + Eq + Copy + Default + Debug, const DIM: usize> PalettedContainer<
     }
 
     /// Sets the value at the given coordinates.
+    #[inline]
     pub fn set(&mut self, x: usize, y: usize, z: usize, value: V) -> V {
         debug_assert!(x < Self::SIZE);
         debug_assert!(y < Self::SIZE);

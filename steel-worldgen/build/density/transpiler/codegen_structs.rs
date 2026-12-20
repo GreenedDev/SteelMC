@@ -3,11 +3,14 @@
 //! Emits noise generator fields, seed-based constructors (including legacy-random
 //! overrides), and the per-column flat-cache with optional grid backing stores.
 
+use std::collections::BTreeSet;
+
 use proc_macro2::{Literal, TokenStream};
 use quote::{format_ident, quote};
 
 use super::TranspilerInput;
 use super::context::TranspileContext;
+use super::graph::collect_references;
 use super::naming::{
     grid_field_ident, named_fn_field_ident, named_fn_ident, noise_field_ident,
     router_cache_field_ident, router_compute_fn_ident, router_grid_field_ident,
@@ -161,6 +164,18 @@ impl TranspileContext {
     /// falls back to on-the-fly computation for out-of-bounds positions.
     #[expect(clippy::too_many_lines, reason = "splitting would hurt readability")]
     pub(super) fn gen_column_cache(&mut self, input: &TranspilerInput) -> TokenStream {
+        // Subset of the flat cache needed by the climate samplers (biome lookup).
+        // Keeping this separate avoids evaluating density-only splines and
+        // noise terms for structure placement and biome-grid sampling.
+        const CLIMATE_ROUTERS: [&str; 6] = [
+            "temperature",
+            "vegetation",
+            "continentalness",
+            "erosion",
+            "ridges",
+            "depth",
+        ];
+
         // Grid dimensions: (16 / cell_width + 1)² entries, known at compile time.
         let grid_side = 16 / input.cell_width + 1;
         let grid_total = (grid_side * grid_side) as usize;
@@ -173,6 +188,36 @@ impl TranspileContext {
             .topo_order
             .iter()
             .filter(|n| self.flat_cached.contains(*n))
+            .collect();
+
+        let mut climate_flat_deps = BTreeSet::new();
+        let mut pending = Vec::new();
+        for router in CLIMATE_ROUTERS {
+            if let Some(df) = input.router_entries.get(router) {
+                pending.extend(collect_references(df));
+            }
+        }
+        let mut visited = BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+            if self.flat_cached.contains(&name) {
+                climate_flat_deps.insert(name.clone());
+            }
+            if let Some(df) = input.registry.get(&name) {
+                pending.extend(collect_references(df));
+            }
+        }
+        let climate_flat_names: Vec<&String> = flat_names
+            .iter()
+            .filter(|name| climate_flat_deps.contains(**name))
+            .copied()
+            .collect();
+        let climate_router_names: Vec<&String> = self
+            .flat_routers
+            .iter()
+            .filter(|name| CLIMATE_ROUTERS.contains(&name.as_str()))
             .collect();
 
         // Active-value fields (one f32 per flat-cached function)
@@ -421,6 +466,61 @@ impl TranspileContext {
             })
             .collect();
 
+        let climate_flat_compute_stmts: Vec<TokenStream> = climate_flat_names
+            .iter()
+            .map(|name| {
+                let field = named_fn_field_ident(name);
+                let compute_fn = named_fn_ident(name);
+                quote! {
+                    let val = #compute_fn(noises, &*self, x, z);
+                    self.#field = val;
+                }
+            })
+            .collect();
+        let climate_flat_store_stmts: Vec<TokenStream> = climate_flat_names
+            .iter()
+            .map(|name| {
+                let active = named_fn_field_ident(name);
+                let grid = grid_field_ident(name);
+                quote! { self.#grid[idx] = self.#active; }
+            })
+            .collect();
+        let climate_flat_load_stmts: Vec<TokenStream> = climate_flat_names
+            .iter()
+            .map(|name| {
+                let active = named_fn_field_ident(name);
+                let grid = grid_field_ident(name);
+                quote! { self.#active = self.#grid[idx]; }
+            })
+            .collect();
+        let climate_router_compute_stmts: Vec<TokenStream> = climate_router_names
+            .iter()
+            .map(|name| {
+                let field = router_cache_field_ident(name);
+                let compute_fn = router_compute_fn_ident(name);
+                quote! {
+                    let val = #compute_fn(noises, &*self, x, z);
+                    self.#field = val;
+                }
+            })
+            .collect();
+        let climate_router_store_stmts: Vec<TokenStream> = climate_router_names
+            .iter()
+            .map(|name| {
+                let active = router_cache_field_ident(name);
+                let grid = router_grid_field_ident(name);
+                quote! { self.#grid[idx] = self.#active; }
+            })
+            .collect();
+        let climate_router_load_stmts: Vec<TokenStream> = climate_router_names
+            .iter()
+            .map(|name| {
+                let active = router_cache_field_ident(name);
+                let grid = router_grid_field_ident(name);
+                quote! { self.#active = self.#grid[idx]; }
+            })
+            .collect();
+
         let noises = &self.noises_ident;
         let cache = &self.cache_ident;
         quote! {
@@ -449,6 +549,10 @@ impl TranspileContext {
                 grid_first_quart_x: i32,
                 grid_first_quart_z: i32,
                 has_grid: bool,
+                grid_complete: bool,
+                climate_valid: bool,
+                climate_qx: i32,
+                climate_qz: i32,
                 // Active value fields (read by compute functions)
                 #(#cache_fields,)*
                 #(#router_fields,)*
@@ -475,6 +579,10 @@ impl TranspileContext {
                         grid_first_quart_x: 0,
                         grid_first_quart_z: 0,
                         has_grid: false,
+                        grid_complete: false,
+                        climate_valid: false,
+                        climate_qx: i32::MIN,
+                        climate_qz: i32::MIN,
                         #(#default_fields,)*
                         #(#router_default_fields,)*
                         #(#inline_noise_default_fields,)*
@@ -494,7 +602,9 @@ impl TranspileContext {
                     self.grid_first_quart_x = chunk_block_x >> 2;
                     self.grid_first_quart_z = chunk_block_z >> 2;
                     self.has_grid = true;
+                    self.grid_complete = true;
                     self.valid = false;
+                    self.climate_valid = false;
 
                     #end_grid_setup
 
@@ -529,7 +639,7 @@ impl TranspileContext {
                     let quart_x = x >> 2;
                     let quart_z = z >> 2;
 
-                    if self.has_grid {
+                    if self.has_grid && self.grid_complete {
                         let rel_x = quart_x - self.grid_first_quart_x;
                         let rel_z = quart_z - self.grid_first_quart_z;
                         if x & 3 == 0 && z & 3 == 0
@@ -550,6 +660,7 @@ impl TranspileContext {
                             self.qx = eval_x;
                             self.qz = eval_z;
                             self.valid = true;
+                            self.climate_valid = false;
                             return;
                         }
                         // Non-grid position: compute on the fly at exact coordinates.
@@ -564,10 +675,11 @@ impl TranspileContext {
                         #(#router_ensure_stmts)*
                         #(#inline_noise_ensure_stmts)*
                         self.valid = true;
+                        self.climate_valid = false;
                         return;
                     }
 
-                    // No grid: compute lazily at exact coordinates.
+                    // No grid (or a climate-only grid): compute lazily at exact coordinates.
                     if self.valid && self.qx == x && self.qz == z {
                         return;
                     }
@@ -579,6 +691,75 @@ impl TranspileContext {
                     #(#router_ensure_stmts)*
                     #(#inline_noise_ensure_stmts)*
                     self.valid = true;
+                    self.climate_valid = false;
+                }
+
+                /// Pre-compute only the climate fields over a chunk's quart grid.
+                pub fn init_climate_grid(&mut self, chunk_block_x: i32, chunk_block_z: i32,
+                                         noises: &#noises) {
+                    self.grid_first_quart_x = chunk_block_x >> 2;
+                    self.grid_first_quart_z = chunk_block_z >> 2;
+                    self.has_grid = true;
+                    self.grid_complete = false;
+                    self.valid = false;
+                    self.climate_valid = false;
+
+                    for rel_z in 0..Self::GRID_SIDE {
+                        for rel_x in 0..Self::GRID_SIDE {
+                            let x = ((self.grid_first_quart_x + rel_x) << 2) as f64;
+                            let z = ((self.grid_first_quart_z + rel_z) << 2) as f64;
+                            let idx = (rel_z * Self::GRID_SIDE + rel_x) as usize;
+
+                            #(#climate_flat_compute_stmts)*
+                            #(#climate_flat_store_stmts)*
+                            #(#climate_router_compute_stmts)*
+                            #(#climate_router_store_stmts)*
+                        }
+                    }
+                }
+
+                /// Ensure only the fields used by climate/biome sampling are populated.
+                pub fn ensure_climate(&mut self, x: i32, z: i32, noises: &#noises) {
+                    self.x = x;
+                    self.z = z;
+                    let quart_x = x >> 2;
+                    let quart_z = z >> 2;
+
+                    if self.has_grid {
+                        let rel_x = quart_x - self.grid_first_quart_x;
+                        let rel_z = quart_z - self.grid_first_quart_z;
+                        if x & 3 == 0 && z & 3 == 0
+                            && rel_x >= 0 && rel_z >= 0
+                            && rel_x < Self::GRID_SIDE
+                            && rel_z < Self::GRID_SIDE
+                        {
+                            let eval_x = quart_x << 2;
+                            let eval_z = quart_z << 2;
+                            if self.climate_valid && self.climate_qx == eval_x && self.climate_qz == eval_z {
+                                return;
+                            }
+                            let idx = (rel_z * Self::GRID_SIDE + rel_x) as usize;
+                            #(#climate_flat_load_stmts)*
+                            #(#climate_router_load_stmts)*
+                            self.climate_qx = eval_x;
+                            self.climate_qz = eval_z;
+                            self.climate_valid = true;
+                            self.valid = false;
+                            return;
+                        }
+                    }
+
+                    if self.climate_valid && self.climate_qx == x && self.climate_qz == z {
+                        return;
+                    }
+                    self.climate_qx = x;
+                    self.climate_qz = z;
+                    let x = x as f64;
+                    let z = z as f64;
+                    #(#climate_flat_compute_stmts)*
+                    #(#climate_router_compute_stmts)*
+                    self.climate_valid = true;
+                    self.valid = false;
                 }
             }
         }
