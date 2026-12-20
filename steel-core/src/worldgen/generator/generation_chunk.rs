@@ -224,22 +224,34 @@ impl GenerationChunk<'_, TerrainPhase> {
             .generation_height_at(HeightmapType::WorldSurfaceWg, local_x, local_z)
     }
 
-    /// Writes one terrain column and applies its Biomes-input heightmap effects.
+    /// Writes one terrain column without updating heightmaps.
     #[inline]
-    pub fn write_column(self, local_x: usize, local_z: usize, blocks: &[(usize, BlockStateId)]) {
+    pub fn write_column_blocks(
+        self,
+        local_x: usize,
+        local_z: usize,
+        blocks: &[(usize, BlockStateId)],
+    ) {
         self.chunk.write_column_blocks_for_generation(
             ChunkStatus::Biomes,
             local_x,
             local_z,
             blocks,
         );
-        self.chunk.update_heightmaps_after_direct_column_writes(
-            ChunkStatus::Biomes,
-            local_x,
-            local_z,
-            blocks,
-        );
         self.chunk.mark_dirty();
+    }
+
+    /// Recomputes worldgen heightmaps for one column from its final states.
+    #[inline]
+    pub fn update_worldgen_column_heightmaps(
+        self,
+        local_x: usize,
+        local_z: usize,
+        column: &[BlockStateId],
+        top_y: i32,
+    ) {
+        self.chunk
+            .update_worldgen_heightmaps_from_column(local_x, local_z, column, top_y);
     }
 
     /// Drops retained generator state after terrain generation.

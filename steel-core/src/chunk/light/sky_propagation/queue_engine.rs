@@ -262,10 +262,13 @@ impl SkyLightPropagationContext<'_, '_, '_> {
             };
 
             for axis_direction in entry.directions().directions() {
-                let neighbor_pos = Self::offset(source_block.block_pos, axis_direction);
-                let Some(neighbor_block) = self.layout.cached_block(neighbor_pos) else {
+                let Some(neighbor_block) = self
+                    .layout
+                    .cached_neighbor(source_block, axis_direction.direction())
+                else {
                     continue;
                 };
+                let neighbor_pos = neighbor_block.block_pos;
                 if !self.light.has_non_missing(neighbor_block) {
                     continue;
                 }
@@ -312,10 +315,13 @@ impl SkyLightPropagationContext<'_, '_, '_> {
             };
 
             for axis_direction in entry.directions().directions() {
-                let neighbor_pos = Self::offset(source_block.block_pos, axis_direction);
-                let Some(neighbor_block) = self.layout.cached_block(neighbor_pos) else {
+                let Some(neighbor_block) = self
+                    .layout
+                    .cached_neighbor(source_block, axis_direction.direction())
+                else {
                     continue;
                 };
+                let neighbor_pos = neighbor_block.block_pos;
                 if !self.light.has_non_missing(neighbor_block) {
                     continue;
                 }
@@ -508,11 +514,6 @@ impl SkyLightPropagationContext<'_, '_, '_> {
         } else {
             LightQueueFlags::EMPTY.with(LightQueueFlags::HAS_SIDED_TRANSPARENT_BLOCKS)
         }
-    }
-
-    pub(super) const fn offset(block_pos: BlockPos, direction: LightAxisDirection) -> BlockPos {
-        let (dx, dy, dz) = direction.offset();
-        block_pos.offset(dx, dy, dz)
     }
 
     pub(super) fn air() -> BlockStateId {

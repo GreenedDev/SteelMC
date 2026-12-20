@@ -294,6 +294,8 @@ impl LightSectionReadCache<'_> {
 
     /// Returns the block state for a cached light block, or air for missing sections.
     #[must_use]
+    #[expect(clippy::inline_always, reason = "hot light propagation block read")]
+    #[inline(always)]
     pub fn get_block_state(&self, cached_block: CachedLightBlock) -> BlockStateId {
         let Some(section) = self.sections.get_slot(cached_block.section_slot) else {
             return Self::air();

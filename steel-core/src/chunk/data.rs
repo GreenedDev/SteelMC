@@ -400,23 +400,43 @@ impl Chunk {
         self.heightmaps.read()
     }
 
-    /// Applies generation heightmap maintenance after direct writes in one column.
-    pub(crate) fn update_heightmaps_after_direct_column_writes(
+    /// Recomputes the two worldgen heightmaps for one column from its final
+    /// column slice after batched surface writes.
+    pub(crate) fn update_worldgen_heightmaps_from_column(
         &self,
-        status: ChunkStatus,
         local_x: usize,
         local_z: usize,
-        relative_writes: &[(usize, BlockStateId)],
+        column: &[BlockStateId],
+        top_y: i32,
     ) {
-        if relative_writes.is_empty() {
+        if column.is_empty() || top_y < self.min_y {
             return;
         }
-        self.update_status_heightmaps_after_column_block_changes(
-            status,
-            local_x,
-            local_z,
-            relative_writes,
-        );
+        let min_y = self.min_y;
+        let last_index = ((top_y - min_y) as usize).min(column.len() - 1);
+
+        let mut world_surface = None;
+        let mut ocean_floor = None;
+        for index in (0..=last_index).rev() {
+            let state = column[index];
+            if world_surface.is_none() && HeightmapType::WorldSurfaceWg.is_opaque(state) {
+                world_surface = Some(min_y + index as i32 + 1);
+            }
+            if ocean_floor.is_none() && HeightmapType::OceanFloorWg.is_opaque(state) {
+                ocean_floor = Some(min_y + index as i32 + 1);
+            }
+            if world_surface.is_some() && ocean_floor.is_some() {
+                break;
+            }
+        }
+
+        let mut heightmaps = self.heightmaps.write();
+        if let Some(heightmap) = heightmaps.get_mut(HeightmapType::WorldSurfaceWg) {
+            heightmap.set_height(local_x, local_z, world_surface.unwrap_or(min_y));
+        }
+        if let Some(heightmap) = heightmaps.get_mut(HeightmapType::OceanFloorWg) {
+            heightmap.set_height(local_x, local_z, ocean_floor.unwrap_or(min_y));
+        }
     }
 
     /// Returns a read guard for the skylight-source cache.
@@ -594,10 +614,11 @@ impl Chunk {
         self.mark_unsaved();
     }
 
-    /// Gets the section index for a given Y coordinate.
+    /// Gets the section index for a Y coordinate already checked against
+    /// `[min_y, min_y + height)`.
     #[must_use]
     const fn get_section_index(&self, y: i32) -> usize {
-        ((y - self.min_y) / 16) as usize
+        ((y - self.min_y) as u32 >> 4) as usize
     }
 
     /// Marks the chunk as unsaved.
@@ -1032,21 +1053,6 @@ impl Chunk {
         );
     }
 
-    pub(crate) fn update_status_heightmaps_after_column_block_changes(
-        &self,
-        status: ChunkStatus,
-        local_x: usize,
-        local_z: usize,
-        relative_writes: &[(usize, BlockStateId)],
-    ) {
-        self.update_heightmaps_after_column_block_changes(
-            status.heightmaps_after(),
-            local_x,
-            local_z,
-            relative_writes,
-        );
-    }
-
     fn update_heightmaps_after_block_change(
         &self,
         heightmap_types: &[HeightmapType],
@@ -1079,56 +1085,33 @@ impl Chunk {
         }
     }
 
-    fn update_heightmaps_after_column_block_changes(
-        &self,
-        heightmap_types: &[HeightmapType],
-        local_x: usize,
-        local_z: usize,
-        relative_writes: &[(usize, BlockStateId)],
-    ) {
-        if relative_writes.is_empty() {
-            return;
-        }
-
-        let min_y = self.min_y;
-        let height = self.height;
-        let sections = &self.sections;
-
-        let get_block = |lx: usize, scan_y: i32, lz: usize| {
-            let scan_section_index = ((scan_y - min_y) / 16) as usize;
-            let scan_local_y = ((scan_y - min_y) % 16) as usize;
-            sections.sections[scan_section_index]
-                .read()
-                .states()
-                .get(lx, scan_local_y, lz)
-        };
-
-        let mut heightmaps = self.heightmaps.write();
-        heightmaps.prime_from_sections(heightmap_types, min_y, height, &sections.sections);
-
-        for &(relative_y, state) in relative_writes {
-            let y = min_y + relative_y as i32;
-            for &hm_type in heightmap_types {
-                let Some(heightmap) = heightmaps.get_mut(hm_type) else {
-                    panic!("heightmap {hm_type:?} missing after priming");
-                };
-                heightmap.update(local_x, y, local_z, state, get_block);
-            }
-        }
-    }
-
     /// Gets a block state at the given position.
     #[must_use]
+    #[expect(clippy::inline_always, reason = "hot worldgen block-state read path")]
+    #[inline(always)]
     pub fn get_block_state(&self, pos: BlockPos) -> BlockStateId {
+        self.get_block_state_with_bounds(pos, self.min_y, self.height)
+    }
+
+    /// Gets a block state using dimension bounds already known by the caller.
+    #[must_use]
+    #[expect(clippy::inline_always, reason = "hot worldgen block-state read path")]
+    #[inline(always)]
+    pub(crate) fn get_block_state_with_bounds(
+        &self,
+        pos: BlockPos,
+        min_y: i32,
+        height: i32,
+    ) -> BlockStateId {
         let y = pos.0.y;
 
         // Check bounds
-        if y < self.min_y || y >= self.min_y + self.height {
+        if y < min_y || y >= min_y + height {
             // Out of bounds - return default air
             return REGISTRY.blocks.get_default_state_id(&vanilla_blocks::AIR);
         }
 
-        let section_index = self.get_section_index(y);
+        let section_index = ((y - min_y) as u32 >> 4) as usize;
         let section = &self.sections.sections[section_index];
         let section_guard = section.read();
 

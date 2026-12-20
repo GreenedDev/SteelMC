@@ -54,6 +54,8 @@ pub struct WorldGenRegion<'a> {
     cache: &'a ChunkHolderCache,
     center: ChunkPos,
     chunk_cache_radius: i32,
+    min_y: i32,
+    height: i32,
     chunks: RefCell<Box<[Option<CachedWorldGenChunk<'a>>]>>,
     worldgen_heightmaps: RefCell<Box<[CachedWorldgenHeightmaps]>>,
     random: RandomSource,
@@ -243,6 +245,8 @@ impl<'a> WorldGenRegion<'a> {
             cache,
             center,
             chunk_cache_radius,
+            min_y: context.min_y(),
+            height: context.height(),
             chunks: RefCell::new(chunks),
             worldgen_heightmaps: RefCell::new(worldgen_heightmaps),
             random,
@@ -263,13 +267,13 @@ impl<'a> WorldGenRegion<'a> {
     /// Returns the minimum build height.
     #[must_use]
     pub const fn min_y(&self) -> i32 {
-        self.context.min_y()
+        self.min_y
     }
 
     /// Returns the world height.
     #[must_use]
     pub const fn height(&self) -> i32 {
-        self.context.height()
+        self.height
     }
 
     /// Returns the minimum Y coordinate used by vanilla `WorldGenerationContext`.
@@ -447,16 +451,18 @@ impl<'a> WorldGenRegion<'a> {
         })
     }
 
+    #[inline]
     fn chunk_cache_index(&self, chunk_x: i32, chunk_z: i32) -> Option<usize> {
-        let radius = self.chunk_cache_radius;
-        let size = radius.checked_mul(2)?.checked_add(1)?;
-        let rel_x = chunk_x.checked_sub(self.center.0.x)?.checked_add(radius)?;
-        let rel_z = chunk_z.checked_sub(self.center.0.y)?.checked_add(radius)?;
+        let radius = i64::from(self.chunk_cache_radius);
+        let size = radius * 2 + 1;
+        let rel_x = i64::from(chunk_x) - i64::from(self.center.0.x) + radius;
+        let rel_z = i64::from(chunk_z) - i64::from(self.center.0.y) + radius;
         if rel_x < 0 || rel_x >= size || rel_z < 0 || rel_z >= size {
             return None;
         }
 
-        usize::try_from(rel_z.checked_mul(size)?.checked_add(rel_x)?).ok()
+        let index = (rel_z as u64) * (size as u64) + (rel_x as u64);
+        usize::try_from(index).ok()
     }
 
     /// Gets a block state through the region dependency contract.
@@ -464,11 +470,28 @@ impl<'a> WorldGenRegion<'a> {
     /// # Panics
     /// Panics if the position's chunk is outside this step's direct dependencies.
     #[must_use]
+    #[inline]
     pub fn block_state(&self, pos: BlockPos) -> BlockStateId {
         let chunk_x = SectionPos::block_to_section_coord(pos.x());
         let chunk_z = SectionPos::block_to_section_coord(pos.z());
+        if let Some(cache_index) = self.chunk_cache_index(chunk_x, chunk_z) {
+            let chunks = self.chunks.borrow();
+            if let Some(Some(cached)) = chunks.get(cache_index) {
+                return cached
+                    .chunk
+                    .get_block_state_with_bounds(pos, self.min_y, self.height);
+            }
+        }
+        self.block_state_slow(chunk_x, chunk_z, pos)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn block_state_slow(&self, chunk_x: i32, chunk_z: i32, pos: BlockPos) -> BlockStateId {
         self.with_cached_chunk(chunk_x, chunk_z, ChunkStatus::Empty, |chunk| {
-            chunk.chunk.get_block_state(pos)
+            chunk
+                .chunk
+                .get_block_state_with_bounds(pos, self.min_y, self.height)
         })
     }
 
@@ -769,6 +792,71 @@ impl<'a> WorldGenRegion<'a> {
         (max_x, max_z): (i32, i32),
         min_height: i32,
     ) -> bool {
+        let min_chunk_x = SectionPos::block_to_section_coord(min_x);
+        let max_chunk_x = SectionPos::block_to_section_coord(max_x);
+        let min_chunk_z = SectionPos::block_to_section_coord(min_z);
+        let max_chunk_z = SectionPos::block_to_section_coord(max_z);
+
+        if CachedWorldgenHeightmaps::supports(heightmap_type) {
+            let all_cached = {
+                let heightmaps = self.worldgen_heightmaps.borrow();
+                let mut all = true;
+                for chunk_x in min_chunk_x..=max_chunk_x {
+                    for chunk_z in min_chunk_z..=max_chunk_z {
+                        let Some(cache_index) = self.chunk_cache_index(chunk_x, chunk_z) else {
+                            all = false;
+                            break;
+                        };
+                        if heightmaps
+                            .get(cache_index)
+                            .and_then(|cached| cached.get(heightmap_type))
+                            .is_none()
+                        {
+                            all = false;
+                            break;
+                        }
+                    }
+                    if !all {
+                        break;
+                    }
+                }
+                all
+            };
+
+            if all_cached {
+                let heightmaps = self.worldgen_heightmaps.borrow();
+                for chunk_x in min_chunk_x..=max_chunk_x {
+                    let chunk_min_x = chunk_x << 4;
+                    let x_start = min_x.max(chunk_min_x);
+                    let x_end = max_x.min(chunk_min_x + 15);
+                    for chunk_z in min_chunk_z..=max_chunk_z {
+                        let chunk_min_z = chunk_z << 4;
+                        let z_start = min_z.max(chunk_min_z);
+                        let z_end = max_z.min(chunk_min_z + 15);
+                        let Some(cache_index) = self.chunk_cache_index(chunk_x, chunk_z) else {
+                            continue;
+                        };
+                        let Some(columns) = heightmaps
+                            .get(cache_index)
+                            .and_then(|cached| cached.get(heightmap_type))
+                        else {
+                            continue;
+                        };
+                        for x in x_start..=x_end {
+                            let local_x = (x & 15) as usize;
+                            for z in z_start..=z_end {
+                                let local_z = (z & 15) as usize;
+                                if columns[local_x + local_z * 16] >= min_height {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+
         let mut probed: SmallVec<[ProbedHeightChunk; INLINE_PROBED_HEIGHT_CHUNKS]> =
             SmallVec::new();
 
